@@ -8,6 +8,8 @@ import math
 from pathlib import Path
 from typing import Any, Literal, Mapping
 
+from vesuvius.ink_detection.data.augmentation_settings import resolve_preset_settings
+
 
 InkMode = Literal["flat", "full_3d", "full_3d_single_wrap"]
 PatchDiscoveryMode = Literal["labeled", "unlabeled"]
@@ -537,6 +539,9 @@ class AugmentationConfig:
     # 0 (absent) adds no transform and draws no random number, so training is as before bit for bit.
     inplane_scale_probability: float = 0.0
     inplane_scale_range: float = 0.0
+    # The default preset's transforms changed by name (``augmentation_settings``: {name: {"share", <setting>: value}};
+    # ``data.augmentation_settings.resolve_preset_settings``). None (absent) builds the preset as it always was.
+    settings: Mapping[str, Any] | None = None
 
     @classmethod
     def from_mapping(cls, authored: Mapping[str, Any]) -> "AugmentationConfig":
@@ -548,12 +553,21 @@ class AugmentationConfig:
             )
         axes = authored.get("augmentation_rotation_axes")
         probability, scale_range = _inplane_scale_from_mapping(authored.get("augmentation_inplane_scale"))
+        settings = authored.get("augmentation_settings")
+        if settings is not None:
+            resolve_preset_settings(settings)  # fails loudly on a bad setting before any data loads
+            if preset != "default" and (named := sorted(set(settings) - {"crop_shift"})):
+                raise ValueError(
+                    f"augmentation_settings {named} change the default preset's transforms, but "
+                    f"augmentation_preset is {preset!r}"
+                )
         return cls(
             preset=preset,
             rotation_axes=None if axes is None else tuple(int(axis) for axis in axes),
             disabled=bool(authored.get("disable_augmentations", False)),
             inplane_scale_probability=probability,
             inplane_scale_range=scale_range,
+            settings=None if settings is None else deepcopy(dict(settings)),
         )
 
 

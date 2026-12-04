@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from vesuvius.ink_detection.data.augmentation_settings import resolve_preset_settings
 from vesuvius.ink_detection.data.augmentations import (
     build_augmentations,
     maybe_translate_crop_bbox,
@@ -136,6 +137,11 @@ class InkDataset(Dataset):
         self._tifxyz_cache: dict[str, object] = {}
         self._stored_resolution_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self.augmentations = None
+        # The native crop translation's chance and shift (``augmentation_settings.crop_shift``; the module's
+        # constants when not set).
+        shift = resolve_preset_settings(config.augmentation.settings)["crop_shift"]
+        self.crop_shift = {"probability": shift["probability"], "min_voxels": shift["min_voxels"],
+                           "max_voxels": shift["max_voxels"]}
         if self.do_augmentations and not config.augmentation.disabled:
             self.augmentations = build_augmentations(
                 config.augmentation.preset,
@@ -145,6 +151,7 @@ class InkDataset(Dataset):
                     config.augmentation.inplane_scale_probability,
                     config.augmentation.inplane_scale_range,
                 ),
+                settings=config.augmentation.settings,
             )
         self.geometric_augmentations = None
         self.photometric_augmentations = None
@@ -358,7 +365,8 @@ class InkDataset(Dataset):
             )
         if self.do_augmentations:
             crop_bbox = maybe_translate_crop_bbox(
-                crop_bbox, patch_positions, patch_valid, patch_supervision
+                crop_bbox, patch_positions, patch_valid, patch_supervision,
+                **self.crop_shift,
             )
         support_bbox, support_positions, support_valid = (
             select_flat_pixels_via_stored_resolution(
