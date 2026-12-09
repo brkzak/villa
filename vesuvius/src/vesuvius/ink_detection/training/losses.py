@@ -9,6 +9,11 @@ import torch
 from torch import nn
 
 from vesuvius.ink_detection.config import InkConfig
+from vesuvius.ink_detection.training.topology_losses import (
+    DEFAULT_SKELETON_ITERATIONS,
+    TOPOLOGY_LOSSES,
+    topology_loss,
+)
 from vesuvius.models.training.loss.nnunet_losses import DC_and_BCE_loss
 
 # The target value of an unlabeled pixel for the PU loss (LabelSmoothedDCAndBCELoss, PU loss). train.prepare_loss_inputs
@@ -73,6 +78,12 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
     with ``f`` the absolute value (``"abs"``) or ``max(0, .)`` (``"clamp"``). ``F`` is a constant, so where the
     excess is 0 or more the value and gradient are those above; without smoothing ``F`` is 0 and the loss is as
     before, bit for bit.
+
+    Topology term (``topology_loss``, ``topology_weight``; ``topology_losses``): soft clDice (Shit et al. 2021) or
+    cbDice (Shi et al. 2024) of the batch, added as ``topology_weight`` times the term to the BCE and Dice, as both
+    papers add it next to Dice and cross-entropy. It reads the hard labels of the supervised pixels only, so the
+    PU loss's unlabeled pixels and every ignored pixel count as neither ink nor papyrus in it. None (the default) is
+    the loss without it, bit for bit.
     """
 
     def __init__(
@@ -83,6 +94,9 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
         bce_background_weight: float = 1.0,
         pu_prior: float | None = None,
         pu_negative_risk: str = "abs",
+        topology_loss: str | None = None,
+        topology_weight: float = 0.0,
+        topology_iterations: int = DEFAULT_SKELETON_ITERATIONS,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -107,6 +121,19 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
             raise ValueError(f"pu_negative_risk must be one of {PU_NEGATIVE_RISKS}, got {pu_negative_risk!r}")
         self.pu_prior = None if pu_prior is None else float(pu_prior)
         self.pu_negative_risk = pu_negative_risk
+        if topology_loss is not None and topology_loss not in TOPOLOGY_LOSSES:
+            raise ValueError(f"topology_loss must be one of {TOPOLOGY_LOSSES}, got {topology_loss!r}")
+        if topology_loss is not None and not (math.isfinite(float(topology_weight)) and float(topology_weight) > 0.0):
+            raise ValueError(f"topology_weight must be a finite number above 0, got {topology_weight}")
+        if (
+            isinstance(topology_iterations, bool)
+            or int(topology_iterations) != topology_iterations
+            or topology_iterations < 1
+        ):
+            raise ValueError(f"topology_iterations must be a whole number of 1 or more, got {topology_iterations}")
+        self.topology_loss = topology_loss
+        self.topology_weight = float(topology_weight) if topology_loss is not None else 0.0
+        self.topology_iterations = int(topology_iterations)
 
     def _pu_bce_sum(
         self, net_output: torch.Tensor, target_regions: torch.Tensor, mask: torch.Tensor
@@ -194,7 +221,14 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
             raise ValueError("bce_ink_weight / bce_background_weight need per-pixel BCE (use_ignore_label or a mask)")
         else:
             ce_loss = self.ce(net_output, smoothed_targets)
-        return self.weight_ce * ce_loss + self.weight_dice * dc_loss
+        total = self.weight_ce * ce_loss + self.weight_dice * dc_loss
+        if self.topology_loss is None:
+            return total
+        # Hard labels of the supervised pixels only (class docstring, Topology term).
+        topology = topology_loss(
+            self.topology_loss, net_output, target_regions, mask, iterations=self.topology_iterations
+        )
+        return total + self.topology_weight * topology
 
 
 class WeightedLossTerm(nn.Module):
@@ -303,6 +337,9 @@ def create_loss(config: InkConfig) -> CompositeLoss:
             bce_background_weight=term.bce_background_weight,
             pu_prior=term.pu_prior,
             pu_negative_risk=term.pu_negative_risk,
+            topology_loss=term.topology_loss,
+            topology_weight=term.topology_weight,
+            topology_iterations=term.topology_iterations,
         )
         terms.append(
             WeightedLossTerm(
