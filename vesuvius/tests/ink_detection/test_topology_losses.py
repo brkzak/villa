@@ -1,4 +1,5 @@
-"""Witnesses for the centerline topology terms of the ink loss: soft clDice and cbDice (training.topology_losses).
+"""Witnesses for the centerline topology terms of the ink loss: soft clDice, cbDice and our soft cbDice
+(training.topology_losses).
 
 The references are copied below as written (clDice: github.com/jocpae/clDice, cbDice: github.com/PengchengShi1220/cbDice
 with scipy's EDT for MONAI's), so a change that drifts from the papers' code fails here.
@@ -19,6 +20,7 @@ from vesuvius.ink_detection.training.losses import (
 )
 from vesuvius.ink_detection.training.topology_losses import (
     cbdice_loss,
+    soft_cbdice_loss,
     soft_cldice_loss,
     soft_skeleton,
 )
@@ -204,7 +206,7 @@ def test_cbdice_without_a_mask_is_the_reference():
         torch.testing.assert_close(grad, logits.grad)
 
 
-@pytest.mark.parametrize("loss_fn", [soft_cldice_loss, cbdice_loss])
+@pytest.mark.parametrize("loss_fn", [soft_cldice_loss, cbdice_loss, soft_cbdice_loss])
 def test_a_sure_right_prediction_costs_nothing_and_a_broken_stroke_costs_more(loss_fn):
     """The point of both terms: a prediction equal to the label scores ~0, and cutting a gap in a stroke costs more
     than shaving the same number of pixels off its edge (the gap breaks the centerline, the edge does not)."""
@@ -220,7 +222,7 @@ def test_a_sure_right_prediction_costs_nothing_and_a_broken_stroke_costs_more(lo
     assert float(loss_fn((gap * 2 - 1) * 20.0, label)) > float(loss_fn((edge * 2 - 1) * 20.0, label))
 
 
-@pytest.mark.parametrize("loss_fn", [soft_cldice_loss, cbdice_loss])
+@pytest.mark.parametrize("loss_fn", [soft_cldice_loss, cbdice_loss, soft_cbdice_loss])
 def test_labels_of_ignored_pixels_change_nothing(loss_fn):
     """An ignored pixel is no label (also the PU loss's unlabeled pixels, target 0.5): whatever its target, the
     term must be the same."""
@@ -261,7 +263,9 @@ def test_the_loss_without_a_topology_term_is_bit_for_bit_the_old_loss():
                        LabelSmoothedDCAndBCELoss(topology_loss=None, **kwargs)(logits, target))
 
 
-@pytest.mark.parametrize("name, fn", [("cldice", soft_cldice_loss), ("cbdice", cbdice_loss)])
+@pytest.mark.parametrize(
+    "name, fn", [("cldice", soft_cldice_loss), ("cbdice", cbdice_loss), ("cbdice_soft", soft_cbdice_loss)]
+)
 def test_the_topology_term_adds_its_weight_times_the_term(name, fn):
     """The term is added next to BCE and Dice, as both papers add it, over the supervised pixels only."""
     label = _strokes()
@@ -290,7 +294,7 @@ def test_configured_topology_term_reaches_the_loss():
 @pytest.mark.parametrize(
     "loss, message",
     [
-        ({"topology_loss": "skeleton"}, "must be 'cldice' or 'cbdice'"),
+        ({"topology_loss": "skeleton"}, "must be 'cldice', 'cbdice' or 'cbdice_soft'"),
         ({"topology_loss": "cldice", "topology_weight": 0.0}, "topology_weight must be"),
         ({"topology_loss": "cldice", "topology_iterations": 0}, "topology_iterations must be"),
         ({"topology_weight": 0.5}, "has no topology_loss"),
@@ -302,3 +306,75 @@ def test_bad_topology_settings_are_refused_when_the_config_is_read(loss, message
     authored["loss"] = loss
     with pytest.raises(ValueError, match=message):
         InkConfig.from_mapping(authored)
+
+
+# --- cbdice_soft: no reference; what it is for ---
+
+
+def _stroke_logits(label: torch.Tensor, ink_prob: float, paper_prob: float = 0.25) -> torch.Tensor:
+    """Logits with one probability on the label's ink and another off it."""
+    prob = torch.where(label > 0, torch.tensor(ink_prob), torch.tensor(paper_prob))
+    return torch.logit(prob)
+
+
+def _bar() -> torch.Tensor:
+    label = torch.zeros(1, 1, 48, 96)
+    label[0, 0, 18:30, 10:86] = 1.0  # a 12-pixel stroke
+    return label
+
+
+def test_cbdice_is_a_step_at_half_and_its_soft_variant_is_not():
+    """Why cbdice_soft exists: cbDice cuts the prediction at 0.5, so the same stroke costs ~1 at 0.49 and ~0 at 0.51
+    (at BCE smoothing 0.5 the ink target is 0.75 and tiles flip across the cut). cbdice_soft must change little there."""
+    label = _bar()
+    hard_low, hard_high = (float(cbdice_loss(_stroke_logits(label, p), label)) for p in (0.49, 0.51))
+    soft_low, soft_high = (float(soft_cbdice_loss(_stroke_logits(label, p), label)) for p in (0.49, 0.51))
+    assert hard_low - hard_high > 0.9
+    assert abs(soft_low - soft_high) < 0.02
+
+
+def test_cbdice_soft_lifts_missed_ink_below_half():
+    """cbDice gives no gradient to an ink pixel below 0.5, so it never helps the model find missed ink; cbdice_soft
+    must push the probability up on the label's centerline wherever it is."""
+    label = _bar()
+    for loss_fn, lifts in ((cbdice_loss, False), (soft_cbdice_loss, True)):
+        logits = _stroke_logits(label, 0.3).requires_grad_(True)
+        loss_fn(logits, label).backward()
+        on_ink = logits.grad[label > 0]
+        if lifts:
+            assert float(on_ink.min()) <= 0.0 and float(on_ink.sum()) < 0.0  # descent raises the ink logits
+        else:
+            assert float(on_ink.abs().max()) == 0.0
+
+
+def test_cbdice_soft_weighs_a_thin_stroke_as_cbdice_does():
+    """cbDice's point, kept: its I_norm weighs a thin stroke's skeleton above a thick one's, so missing a thin stroke
+    costs more than missing a thick stroke of the same length (an unweighted skeleton would cost both alike)."""
+    label = torch.zeros(1, 1, 64, 96)
+    label[0, 0, 8:24, 10:86] = 1.0  # thick: 16 pixels
+    label[0, 0, 44:48, 10:86] = 1.0  # thin: 4 pixels
+    no_thin = label.clone()
+    no_thin[0, 0, 44:48] = 0.0
+    no_thick = label.clone()
+    no_thick[0, 0, 8:24] = 0.0
+    missed_thin = float(soft_cbdice_loss((no_thin * 2 - 1) * 20.0, label))
+    missed_thick = float(soft_cbdice_loss((no_thick * 2 - 1) * 20.0, label))
+    assert float(soft_cbdice_loss((label * 2 - 1) * 20.0, label)) < 1e-3
+    assert missed_thin > missed_thick
+
+
+def test_cbdice_soft_penalises_ink_off_the_label():
+    """A sure stroke where the label has none must cost much more than none at all next to a right prediction."""
+    label = _bar()
+    right = (label * 2 - 1) * 20.0
+    extra = label.clone()
+    extra[0, 0, 2:8, 10:86] = 1.0
+    assert float(soft_cbdice_loss((extra * 2 - 1) * 20.0, label)) > float(soft_cbdice_loss(right, label)) + 0.1
+
+
+def test_cbdice_soft_reaches_the_loss_from_the_config():
+    """loss.topology_loss "cbdice_soft" must be read and reach the module."""
+    authored = _config_mapping()
+    authored["loss"] = {"dice_weight": 0.25, "topology_loss": "cbdice_soft", "topology_weight": 0.5}
+    module = create_loss(InkConfig.from_mapping(authored)).terms[0].module
+    assert (module.topology_loss, module.topology_weight) == ("cbdice_soft", 0.5)

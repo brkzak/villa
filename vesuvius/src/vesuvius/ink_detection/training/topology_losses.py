@@ -14,6 +14,15 @@ replace the Dice term.
   distance to the boundary, normalised by the largest skeleton radius of its tile, so a thin stroke counts as much as
   a thick one. The skeletons and distance maps are taken of hard (0.5-threshold) masks without a gradient, as in the
   reference; the gradient flows through the probabilities that weigh them.
+- ``cbdice_soft``: our variant of cbDice, not in the paper. cbDice cuts the prediction at 0.5 before it takes the
+  skeleton and the distances, so a pixel below 0.5 gets no gradient and the term is close to a step (1 just below the
+  cut, 0 just above it, for a stroke the label agrees with). With BCE label smoothing the ink target is 0.75, so many
+  pixels sit near the cut and the term flips. ``cbdice_soft`` takes the prediction's side as soft clDice does (the
+  soft skeleton of the probabilities, no cut), so every pixel has a gradient, and keeps cbDice's radius weights on the
+  label's side, the only side with a fixed shape: topology sensitivity weighs each label skeleton pixel by cbDice's
+  ``I_norm``, so a thin stroke counts as much as a thick one. Topology precision is clDice's (the predicted skeleton
+  inside the label): a depth weight on it, as cbDice has, would charge a stroke shaved by one pixel at its edge, which
+  the reference charges almost nothing (it weighs that by the prediction's own radius, which needs the cut).
 
 What differs from the references, and why:
 
@@ -38,7 +47,7 @@ import torch.nn.functional as F
 from scipy.ndimage import distance_transform_edt
 
 # The terms ``topology_loss`` can name (``config.LossTermConfig``).
-TOPOLOGY_LOSSES = ("cldice", "cbdice")
+TOPOLOGY_LOSSES = ("cldice", "cbdice", "cbdice_soft")
 
 # Skeleton iterations of both references (clDice's SoftSkeletonize(num_iter=10); cbDice's iter_=10). A stroke wider
 # than about twice this many pixels keeps a band, not a line, as its skeleton.
@@ -48,6 +57,9 @@ DEFAULT_SKELETON_ITERATIONS = 10
 # (nnUNetTrainer_CE_DC_CBDC) passes 1e-3.
 CLDICE_SMOOTH = 1.0
 CBDICE_SMOOTH = 1e-3
+# cbdice_soft has no reference; it takes clDice's 1.0, as its prediction side is clDice's (a soft skeleton, whose sum
+# is small next to a hard one's, so 1e-3 would make a batch without ink swing between 0 and 1).
+SOFT_CBDICE_SMOOTH = 1.0
 
 
 def _check_spatial(tensor: torch.Tensor, name: str) -> None:
@@ -244,6 +256,72 @@ def cbdice_loss(
     return 1.0 - 2.0 * w_tprec * w_tsens / (w_tprec + w_tsens)
 
 
+def _inverse_radius_on_skeleton(label: torch.Tensor, skel: torch.Tensor, dim: int) -> torch.Tensor:
+    """cbDice's ``I_norm`` on the label's skeleton (the reference's ``get_weights``), without a gradient.
+
+    Args:
+        label: ``(B, ...)`` 0 / 1 label.
+        skel: ``(B, ...)`` 0 / 1 skeleton of ``label``.
+        dim: 2 or 3, the spatial dimensions (cbDice squares ``I_norm`` in 3D).
+
+    Returns:
+        ``(B, ...)`` float32 on the label's device: ``(R_max - R + R_min) / R_max`` on the skeleton, with ``R`` the
+        skeleton pixel's distance to the edge (its stroke's half-width) and ``R_max`` / ``R_min`` the tile's largest /
+        smallest, each at least 1 as in the reference; 0 off the skeleton.
+    """
+    line = skel.detach() > 0.5
+    distances = _distance_inside(label)
+    radius = distances * line
+    out = torch.zeros_like(distances)
+    for index in range(distances.shape[0]):
+        radius_max = torch.clamp(radius[index].max(), min=1.0)
+        # The reference's min is over every pixel, off-skeleton zeros included, so it is 1; kept as written.
+        radius_min = torch.clamp(radius[index].min(), min=1.0)
+        inverse = (radius_max - radius[index] + radius_min) / radius_max
+        out[index] = inverse if dim == 2 else inverse**2
+    return out * line
+
+
+def soft_cbdice_loss(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    *,
+    iterations: int = DEFAULT_SKELETON_ITERATIONS,
+    smooth: float = SOFT_CBDICE_SMOOTH,
+) -> torch.Tensor:
+    """Soft cbDice loss (``cbdice_soft``, module docstring), ``1 - score``, over the whole batch. Not in the paper.
+
+    ``tprec = sum(S_p * V_l) / sum(S_p)`` (clDice's) and ``tsens = sum(I_l * p) / sum(I_l)``, each over the supervised
+    pixels, with ``S_p`` the soft skeleton of the probabilities, ``V_l`` the label, ``I_l`` cbDice's ``I_norm`` on the
+    label's skeleton (:func:`_inverse_radius_on_skeleton`) and ``p`` the probability. No threshold on the prediction: the value is
+    continuous in the logits and every pixel under the prediction's skeleton or on the label's has a gradient.
+
+    Args:
+        logits: ``(B, 1, H, W)`` or ``(B, 1, D, H, W)`` ink logits.
+        target: the same shape, ink labels (above 0 is ink).
+        mask: the same shape, True where a pixel is supervised; None: every pixel.
+        iterations: soft skeleton iterations.
+        smooth: added to each ratio's numerator and denominator.
+
+    Returns:
+        A scalar in [0, 1]; about 0 for a sure prediction that matches the label.
+    """
+    _check_spatial(logits, "logits")
+    if target.shape != logits.shape or (mask is not None and mask.shape != logits.shape):
+        raise ValueError(f"target and mask must have the logits' shape {tuple(logits.shape)}")
+    prob = torch.sigmoid(logits.float())
+    weight = _supervised(mask, prob)
+    with torch.no_grad():
+        label = _hard_label(target, mask)
+        skel_true = soft_skeleton(label, iterations)
+        i_skel = _inverse_radius_on_skeleton(label[:, 0], skel_true[:, 0], logits.ndim - 2).unsqueeze(1)
+    skel_pred = soft_skeleton(prob, iterations)
+    tprec = (torch.sum(skel_pred * label * weight) + smooth) / (torch.sum(skel_pred * weight) + smooth)
+    tsens = (torch.sum(i_skel * prob * weight) + smooth) / (torch.sum(i_skel * weight) + smooth)
+    return 1.0 - 2.0 * tprec * tsens / (tprec + tsens)
+
+
 def topology_loss(
     name: str,
     logits: torch.Tensor,
@@ -261,4 +339,6 @@ def topology_loss(
         return soft_cldice_loss(logits, target, mask, iterations=iterations)
     if name == "cbdice":
         return cbdice_loss(logits, target, mask, iterations=iterations)
+    if name == "cbdice_soft":
+        return soft_cbdice_loss(logits, target, mask, iterations=iterations)
     raise ValueError(f"topology_loss must be one of {TOPOLOGY_LOSSES}, got {name!r}")

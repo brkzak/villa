@@ -1110,7 +1110,7 @@ class LossTermConfig:
     # What the PU loss does with a negative estimate (losses.PU_NEGATIVE_RISKS): "abs" (nnPU) or "clamp" (ScribblePU).
     pu_negative_risk: str = "abs"
     # Centerline topology term (losses.LabelSmoothedDCAndBCELoss, Topology term; training.topology_losses): "cldice",
-    # "cbdice" or None (none), its weight next to the BCE and Dice, and its skeleton iterations.
+    # "cbdice", "cbdice_soft" or None (none), its weight next to the BCE and Dice, and its skeleton iterations.
     topology_loss: str | None = None
     topology_weight: float = 0.0
     topology_iterations: int = 10
@@ -1146,7 +1146,7 @@ def _pu_negative_risk(term: Mapping[str, Any], authored: Mapping[str, Any], inde
 
 
 def _topology(term: Mapping[str, Any], index: int) -> dict[str, Any]:
-    """A loss term's topology term as ``LossTermConfig`` fields. ``topology_loss`` is "cldice", "cbdice" or absent
+    """A loss term's topology term as ``LossTermConfig`` fields. ``topology_loss`` is "cldice", "cbdice", "cbdice_soft" or absent
     (no term, weight 0); with a term its ``topology_weight`` (default 1.0) must be above 0 and its
     ``topology_iterations`` (default 10, both references') a whole number of 1 or more. A weight or iterations without
     a term is refused, where it would change nothing without saying so."""
@@ -1156,8 +1156,10 @@ def _topology(term: Mapping[str, Any], index: int) -> dict[str, Any]:
             if key in term:
                 raise ValueError(f"loss.terms[{index}].{key} is set but the term has no topology_loss")
         return {}
-    if name not in ("cldice", "cbdice"):
-        raise ValueError(f"loss.terms[{index}].topology_loss must be 'cldice' or 'cbdice', got {name!r}")
+    if name not in ("cldice", "cbdice", "cbdice_soft"):
+        raise ValueError(
+            f"loss.terms[{index}].topology_loss must be 'cldice', 'cbdice' or 'cbdice_soft', got {name!r}"
+        )
     weight = float(term.get("topology_weight", 1.0))
     if not (math.isfinite(weight) and weight > 0.0):
         raise ValueError(f"loss.terms[{index}].topology_weight must be a finite number above 0, got {weight}")
