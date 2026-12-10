@@ -686,10 +686,12 @@ def _run_training(request: TrainingRequest) -> int:
     freeze_encoder = config.ink.model.freeze_encoder
     frozen_encoder = unwrapped_model.shared_encoder if freeze_encoder else None
     ema_model = deepcopy(unwrapped_model) if config.ema.enabled else None
-    # Bootstrapping's teacher is the EMA copy (losses.LabelSmoothedDCAndBCELoss); the config refuses one without it.
-    bootstrap_beta = config.ink.loss.bootstrap_beta
-    if bootstrap_beta is not None and ema_model is None:
-        raise ValueError("loss.bootstrap_beta needs ema.enabled: the EMA weights are its teacher")
+    # The teacher of bootstrapping, ELR and confident masking is the EMA copy (losses.LabelSmoothedDCAndBCELoss); the
+    # config refuses one without it.
+    uses_teacher = config.ink.loss.uses_teacher
+    if uses_teacher and ema_model is None:
+        raise ValueError("loss.bootstrap_beta, elr_lambda or confident_mask_threshold needs ema.enabled: "
+                         "the EMA weights are its teacher")
     if ema_model is not None:
         ema_model.eval()
         for parameter in ema_model.parameters():
@@ -816,6 +818,9 @@ def _run_training(request: TrainingRequest) -> int:
 
     for step in progress:
         model.train()
+        # ELR and confident masking act only in training mode (losses.LabelSmoothedDCAndBCELoss); validation below
+        # puts the loss in eval mode, so its val_loss compares with a run without them.
+        loss.train()
         if frozen_encoder is not None:
             frozen_encoder.eval()
         fetch_started_at = time.perf_counter()
@@ -864,9 +869,9 @@ def _run_training(request: TrainingRequest) -> int:
             targets_with_ignore = concatenate_deep_supervision_ignore(
                 targets, ignore_mask, loss_predictions
             )
-            if bootstrap_beta is not None:
-                # Bootstrapping (losses.LabelSmoothedDCAndBCELoss): the EMA weights' prediction of this same batch
-                # is the teacher. It is taken before this step's EMA update and carries no gradient.
+            if uses_teacher:
+                # Bootstrapping, ELR and masking (losses.LabelSmoothedDCAndBCELoss): the EMA weights' prediction of
+                # this same batch is the teacher. It is taken before this step's EMA update and carries no gradient.
                 with torch.no_grad():
                     with accelerator.autocast():
                         teacher_predictions = run_model_forward(
@@ -1065,6 +1070,7 @@ def _run_training(request: TrainingRequest) -> int:
                 preview_ignore,
             )
             model.eval()
+            loss.eval()
             val_loss_total = torch.zeros(
                 (), device=accelerator.device, dtype=torch.float32
             )
@@ -1127,7 +1133,7 @@ def _run_training(request: TrainingRequest) -> int:
                             val_targets, val_ignore, val_loss_predictions
                         )
                     )
-                    if bootstrap_beta is not None:
+                    if uses_teacher:
                         # The label is its own teacher: the val_loss is measured against the labels alone, so it
                         # compares with a run without bootstrapping.
                         val_targets_with_ignore = with_teacher(
@@ -1208,7 +1214,7 @@ def _run_training(request: TrainingRequest) -> int:
                                 ema_loss_predictions,
                             )
                         )
-                        if bootstrap_beta is not None:
+                        if uses_teacher:
                             # As the val_loss above: against the labels alone.
                             ema_targets_with_ignore = with_teacher(
                                 ema_targets_with_ignore, None

@@ -1201,6 +1201,20 @@ class LossConfig:
     # beta * label + (1 - beta) * the EMA teacher's prediction. Strictly between 0 and 1; None is the plain loss. One
     # value for the whole loss, as the teacher's prediction rides in the targets every term reads (losses.with_teacher).
     bootstrap_beta: float | None = None
+    # Noisy-label settings of the whole loss (losses.LabelSmoothedDCAndBCELoss: Generalized cross-entropy, ELR,
+    # Confident pixel masking). gce_q in (0, 1]; elr_lambda above 0; confident_mask_threshold in (0.5, 1). None is the
+    # loss without each, bit for bit. ELR and masking read the EMA teacher, as bootstrapping does.
+    gce_q: float | None = None
+    elr_lambda: float | None = None
+    confident_mask_threshold: float | None = None
+
+    @property
+    def uses_teacher(self) -> bool:
+        """Whether the targets must carry the EMA teacher's prediction (losses.with_teacher): bootstrapping, ELR or
+        confident masking is on."""
+        return any(
+            value is not None for value in (self.bootstrap_beta, self.elr_lambda, self.confident_mask_threshold)
+        )
 
     @classmethod
     def from_mapping(cls, authored: Mapping[str, Any]) -> "LossConfig":
@@ -1322,7 +1336,40 @@ class LossConfig:
             terms=tuple(terms),
             pu_unlabeled_label=_pu_unlabeled_label(authored) if pu else None,
             bootstrap_beta=_bootstrap_beta(raw_loss),
+            **_noisy_label_settings(raw_loss, pu),
         )
+
+
+def _noisy_label_settings(raw_loss: Mapping[str, Any], pu: bool) -> dict[str, float | None]:
+    """The loss's ``gce_q``, ``elr_lambda`` and ``confident_mask_threshold`` (absent or null: off), checked here so a
+    bad value fails when the config is read, not at the first step (losses.LabelSmoothedDCAndBCELoss checks again).
+
+    Raises:
+        ValueError: a bool or non-finite value, ``gce_q`` outside (0, 1], ``elr_lambda`` not above 0,
+            ``confident_mask_threshold`` outside (0.5, 1), or ``gce_q`` with a PU prior (its risk is made of BCE).
+    """
+    ranges = {
+        "gce_q": (0.0, 1.0, True),
+        "elr_lambda": (0.0, math.inf, False),
+        "confident_mask_threshold": (0.5, 1.0, False),
+    }
+    out: dict[str, float | None] = {}
+    for key, (low, high, high_included) in ranges.items():
+        value = raw_loss.get(key)
+        if value is None:
+            out[key] = None
+            continue
+        if isinstance(value, bool):
+            raise ValueError(f"loss.{key} must be a number, got {value!r}")
+        number = float(value)
+        inside = number > low and (number <= high if high_included else number < high)
+        if not (math.isfinite(number) and inside):
+            bound = f"at most {high}" if high_included else f"below {high}"
+            raise ValueError(f"loss.{key} must be above {low} and {bound}, got {value}")
+        out[key] = number
+    if out["gce_q"] is not None and pu:
+        raise ValueError("loss.gce_q cannot be used with a PU prior: the PU risk is made of BCE terms")
+    return out
 
 
 def _bootstrap_beta(raw_loss: Mapping[str, Any]) -> float | None:
@@ -1787,14 +1834,19 @@ class TrainingConfig:
                 "dynamic_label with patch_discovery_mode='unlabeled' requires "
                 "force_full_supervision=true"
             )
-        if ink.loss.bootstrap_beta is not None:
+        if ink.loss.uses_teacher:
             ema_settings = EmaConfig.from_mapping(canonical)
-            # The teacher of the bootstrapped target is the EMA copy of the weights (train.py, Bootstrapping).
+            names = ", ".join(
+                f"loss.{key}"
+                for key in ("bootstrap_beta", "elr_lambda", "confident_mask_threshold")
+                if getattr(ink.loss, key) is not None
+            )
+            # The teacher of bootstrapping, ELR and masking is the EMA copy of the weights (train.py, Bootstrapping).
             if not ema_settings.enabled:
-                raise ValueError("loss.bootstrap_beta needs ema.enabled: the EMA weights are its teacher")
+                raise ValueError(f"{names} needs ema.enabled: the EMA weights are its teacher")
             if dynamic_label is not None or force_full_supervision:
                 # Untested together: a dynamic label already replaces the labels with a frozen model's prediction.
-                raise ValueError("loss.bootstrap_beta cannot be used with dynamic_label")
+                raise ValueError(f"{names} cannot be used with dynamic_label")
         group_objective = _group_objective_config(canonical)
         if group_objective is not None:
             # Both modes need each sample's dataset; the coordinate patches of extra_patches carry none.

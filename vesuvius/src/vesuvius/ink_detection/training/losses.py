@@ -25,6 +25,10 @@ PU_UNLABELED_TARGET = 0.5
 # reverses its gradient (nnPU), "clamp" drops it (ScribblePU's no-ascent risk).
 PU_NEGATIVE_RISKS = ("abs", "clamp")
 
+# ELR's clamp of the prediction before the log (Liu et al. 2020, their code's ``torch.clamp(y_pred, 1e-4, 1.0 - 1e-4)``):
+# keeps log(1 - <p, t>) finite where the prediction already equals a sure teacher.
+ELR_CLAMP = 1e-4
+
 
 class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
     """Combine Dice and BCE with optional smoothing of BCE targets.
@@ -100,6 +104,44 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
     BCE of the supervised pixels changes: the Dice term, the topology term, the class weights and the PU loss's
     unlabeled pixels read the label as before. None (the default) is the loss without it, bit for bit, and the
     targets carry no teacher channel.
+
+    Generalized cross-entropy (``gce_q``; Zhang & Sabuncu 2018, "Generalized Cross Entropy Loss for Training Deep
+    Neural Networks with Noisy Labels", Eq. 6): the BCE of every supervised pixel is replaced by the L_q loss of its
+    (smoothed, bootstrapped) target ``t`` and ink probability ``p``:
+
+        L_q = (t (1 - p^q) + (1 - t) (1 - (1 - p)^q)) / q
+
+    For a hard label this is the paper's ``(1 - p_y^q) / q``; a soft target takes the mix of both classes, as BCE does.
+    ``q`` -> 0 is the BCE, ``q`` = 1 is the mean absolute error (robust to wrong labels, slow to learn); the paper
+    uses 0.7. A wrong label costs at most ``1 / q`` per pixel, where BCE grows without bound, so a few wrong labels
+    cannot dominate the gradient. ``1 - p^q`` is taken as ``-expm1(q * logsigmoid(x))`` so a sure logit stays finite. Unlike
+    BCE the loss is not lowest at ``p = t`` for a soft target: with smoothing 0.5 (``t`` 0.75) and ``q`` 0.7 it is
+    lowest at ``p`` = 0.975, so maps come out sharper. Class weights act on it as on the BCE. Refused with a PU prior,
+    whose risk estimate is made of BCE terms. None (the default) is the BCE, bit for bit.
+
+    ELR (``elr_lambda``; early-learning regularization, Liu et al. 2020, "Early-Learning Regularization Prevents
+    Memorization of Noisy Labels", Eq. 6): adds ``elr_lambda`` times the mean over the supervised pixels of
+
+        log(1 - (p q + (1 - p)(1 - q)))
+
+    with ``q`` the teacher's ink probability (the targets' teacher channel, as for bootstrapping) and ``p`` clamped
+    to [:data:`ELR_CLAMP`, 1 - :data:`ELR_CLAMP`]. Its gradient pulls ``p`` toward ``q``; it is strongest where the
+    two agree, so the model keeps what it learned early (mostly the right labels) when the BCE starts to fit the wrong
+    ones. The paper's ``q`` is a running average of each sample's past predictions; its ELR+ takes it from a
+    weight-averaged copy of the network, which is what the training loop passes (the EMA weights, ``train.py``).
+    The term is 0 or below (a log of a number up to 1), so a run with it has a lower loss; it counts only while the
+    module is in training mode, so the val_loss compares with a run without it. The paper uses 3 (CIFAR-10) to 7
+    (CIFAR-100). None (the default) is the loss without it, bit for bit.
+
+    Confident pixel masking (``confident_mask_threshold`` ``c``): in training mode, a supervised pixel is left out of
+    every term (BCE, Dice, topology, ELR) when the teacher is sure the label is wrong: labelled ink with ``q`` at
+    ``1 - c`` or below, or labelled papyrus with ``q`` at ``c`` or above. It is the "small-loss" idea of co-teaching
+    (Han et al. 2018) and of confident learning (Northcutt et al. 2021), with the EMA teacher as the judge, so the
+    model is not pushed toward a label the teacher has long rejected. The pixel counts as ignored, not as the other
+    class (bootstrapping does that). The share of supervised pixels left out is reported as the auxiliary metric
+    ``masked_share``. None (the default) is the loss without it, bit for bit.
+
+    Bootstrapping, ELR and masking all read the teacher channel; any one of them makes the targets carry it.
     """
 
     def __init__(
@@ -114,6 +156,9 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
         topology_weight: float = 0.0,
         topology_iterations: int = DEFAULT_SKELETON_ITERATIONS,
         bootstrap_beta: float | None = None,
+        gce_q: float | None = None,
+        elr_lambda: float | None = None,
+        confident_mask_threshold: float | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -159,6 +204,20 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
             if not self.use_ignore_label:
                 raise ValueError("bootstrap_beta needs the ignore channel (use_ignore_label): the teacher rides before it")
         self.bootstrap_beta = None if bootstrap_beta is None else float(bootstrap_beta)
+        self.gce_q = _checked_setting("gce_q", gce_q, low=0.0, high=1.0, high_included=True)
+        if self.gce_q is not None and self.pu_prior is not None:
+            raise ValueError("gce_q cannot be used with pu_prior: the PU risk is made of BCE terms")
+        if self.gce_q is not None and not self.use_ignore_label:
+            raise ValueError("gce_q needs per-pixel losses (use_ignore_label)")
+        self.elr_lambda = _checked_setting("elr_lambda", elr_lambda, low=0.0, high=math.inf)
+        self.confident_mask_threshold = _checked_setting(
+            "confident_mask_threshold", confident_mask_threshold, low=0.5, high=1.0
+        )
+        self.uses_teacher = any(
+            value is not None for value in (self.bootstrap_beta, self.elr_lambda, self.confident_mask_threshold)
+        )
+        if self.uses_teacher and not self.use_ignore_label:
+            raise ValueError("a teacher (ELR, confident masking) needs the ignore channel (use_ignore_label)")
 
     def _pu_bce_sum(
         self, net_output: torch.Tensor, target_regions: torch.Tensor, mask: torch.Tensor
@@ -225,22 +284,34 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
             else:
                 mask = (1 - target[:, -1:]).bool()
             target_regions = target[:, :-1]
-            if self.bootstrap_beta is not None:
+            if self.uses_teacher:
                 target_regions, teacher = split_teacher(target_regions, net_output.shape[1])
         else:
             target_regions = target
             mask = loss_mask
 
+        auxiliary: dict[str, torch.Tensor] = {}
+        if self.confident_mask_threshold is not None and self.training:
+            # Class docstring, Confident pixel masking: the pixel leaves every term, as an ignored pixel does.
+            rejected = self._teacher_rejects(target_regions, teacher) & mask
+            supervised = mask.sum()
+            mask = mask & ~rejected
+            auxiliary["masked_share"] = (rejected.sum() / torch.clip(supervised, min=1)).detach().float()
+
         dc_loss = self.dc(net_output, target_regions, loss_mask=mask)
         bce_targets = target_regions
-        if teacher is not None:
+        if self.bootstrap_beta is not None:
             # Class docstring, Bootstrapping: written so a teacher equal to the label leaves the label bit for bit.
             label = target_regions.float()
             bce_targets = label + (1.0 - self.bootstrap_beta) * (teacher.float() - label)
         smoothed_targets = self._smooth_bce_targets(bce_targets)
         weights = self._class_weights(target_regions)
         if mask is not None:
-            pixel_ce = self.ce(net_output, smoothed_targets)
+            pixel_ce = (
+                self.ce(net_output, smoothed_targets)
+                if self.gce_q is None
+                else generalized_cross_entropy(net_output, smoothed_targets, self.gce_q)
+            )
             if weights is not None:
                 pixel_ce = pixel_ce * weights
             if self.pu_prior is None:
@@ -255,13 +326,74 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
         else:
             ce_loss = self.ce(net_output, smoothed_targets)
         total = self.weight_ce * ce_loss + self.weight_dice * dc_loss
-        if self.topology_loss is None:
-            return total
-        # Hard labels of the supervised pixels only (class docstring, Topology term).
-        topology = topology_loss(
-            self.topology_loss, net_output, target_regions, mask, iterations=self.topology_iterations
-        )
-        return total + self.topology_weight * topology
+        if self.elr_lambda is not None and self.training:
+            total = total + self.elr_lambda * elr_term(net_output, teacher, mask)
+        if self.topology_loss is not None:
+            # Hard labels of the supervised pixels only (class docstring, Topology term).
+            topology = topology_loss(
+                self.topology_loss, net_output, target_regions, mask, iterations=self.topology_iterations
+            )
+            total = total + self.topology_weight * topology
+        return (total, auxiliary) if auxiliary else total
+
+    def _teacher_rejects(self, target_regions: torch.Tensor, teacher: torch.Tensor) -> torch.Tensor:
+        """``(B, 1, ...)`` bool: pixels whose label the teacher is sure of the other way (class docstring, Confident
+        pixel masking). A pixel rejected in any channel is rejected, as the ignore channel is one for all."""
+        threshold = self.confident_mask_threshold
+        label_is_ink = target_regions.float() >= 0.5
+        q = teacher.float()
+        rejected = torch.where(label_is_ink, q <= 1.0 - threshold, q >= threshold)
+        return rejected.any(dim=1, keepdim=True)
+
+
+def _checked_setting(
+    name: str, value: Any, *, low: float, high: float, high_included: bool = False
+) -> float | None:
+    """``value`` as a float, None for None. It must lie above ``low`` and below ``high`` (or at it, with
+    ``high_included``).
+
+    Raises:
+        ValueError: a bool, a non-finite number or one outside the range.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number, got {value!r}")
+    number = float(value)
+    inside = number > low and (number <= high if high_included else number < high)
+    if not (math.isfinite(number) and inside):
+        bound = f"at most {high}" if high_included else f"below {high}"
+        raise ValueError(f"{name} must be above {low} and {bound}, got {value!r}")
+    return number
+
+
+def generalized_cross_entropy(logits: torch.Tensor, targets: torch.Tensor, q: float) -> torch.Tensor:
+    """Per-pixel L_q loss (LabelSmoothedDCAndBCELoss, Generalized cross-entropy) of ``logits`` against soft
+    ``targets`` in [0, 1], the same shape; float32 whatever the logits' dtype.
+
+    ``1 - p^q`` is ``-expm1(q * logsigmoid(x))`` (and ``1 - (1 - p)^q`` the same of ``-x``): finite with a finite
+    gradient for any logit, where ``sigmoid(x) ** q`` has an infinite slope at ``p`` = 0, and exact for a small
+    ``q``, where ``1 - exp(.)`` would lose the digits that make it the BCE.
+    """
+    x = logits.float()
+    t = targets.float()
+    one_minus_p_q = -torch.expm1(q * torch.nn.functional.logsigmoid(x))
+    one_minus_not_p_q = -torch.expm1(q * torch.nn.functional.logsigmoid(-x))
+    return (t * one_minus_p_q + (1.0 - t) * one_minus_not_p_q) / q
+
+
+def elr_term(logits: torch.Tensor, teacher: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """ELR's regularizer (LabelSmoothedDCAndBCELoss, ELR): the mean over ``mask``'s pixels (all, for None) of
+    ``log(1 - (p q + (1 - p)(1 - q)))``, ``p`` the clamped ink probability of ``logits`` and ``q`` the ``teacher``'s,
+    which carries no gradient. 0 when no pixel is supervised."""
+    p = torch.clamp(torch.sigmoid(logits.float()), ELR_CLAMP, 1.0 - ELR_CLAMP)
+    q = teacher.detach().float()
+    agreement = p * q + (1.0 - p) * (1.0 - q)
+    pixel = torch.log(1.0 - agreement)
+    if mask is None:
+        return pixel.mean()
+    weight = mask.to(pixel.dtype).expand_as(pixel)
+    return (pixel * weight).sum() / torch.clip(weight.sum(), min=1.0)
 
 
 def split_teacher(target_regions: torch.Tensor, channels: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -418,6 +550,9 @@ def create_loss(config: InkConfig) -> CompositeLoss:
             topology_weight=term.topology_weight,
             topology_iterations=term.topology_iterations,
             bootstrap_beta=config.loss.bootstrap_beta,
+            gce_q=config.loss.gce_q,
+            elr_lambda=config.loss.elr_lambda,
+            confident_mask_threshold=config.loss.confident_mask_threshold,
         )
         terms.append(
             WeightedLossTerm(
