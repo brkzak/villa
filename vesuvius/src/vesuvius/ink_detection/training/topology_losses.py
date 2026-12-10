@@ -1,4 +1,4 @@
-"""Centerline topology terms of the ink loss: soft clDice and cbDice.
+"""Topology terms of the ink loss: soft clDice, cbDice, our soft cbDice and Topograph.
 
 Both terms compare the skeleton (centerline) of the prediction with the label mask and the skeleton of the label with
 the prediction, so a broken or a fused stroke costs more than a pixel count says. They are added to the BCE and Dice
@@ -24,6 +24,18 @@ replace the Dice term.
   inside the label): a depth weight on it, as cbDice has, would charge a stroke shaved by one pixel at its edge, which
   the reference charges almost nothing (it weighs that by the prediction's own radius, which needs the cut).
 
+- ``topograph``: Topograph's component graph loss, Lux, Berger et al., "Topograph: An Efficient Graph-Based Framework
+  for Strictly Topology Preserving Image Segmentation", ICLR 2025, after github.com/AlexanderHBerger/Topograph (MIT),
+  ``losses/topograph.py`` (``TopographLoss``, its pure-Python path). Not a centerline term: the prediction (cut at
+  0.5) and the label are overlaid into four classes (true/false ink/papyrus), each class's connected regions are the
+  nodes of a graph, and a wrongly predicted region is *critical* unless it touches exactly one correct papyrus region
+  and exactly one ink component of the other map (Eq. 1-2): a stray blob, a gap that breaks a stroke, a bridge that
+  joins two strokes and a hole are critical; a bump or a notch on a stroke's edge is not. The term is the sum over
+  the critical regions of the mean probability of the (wrong) predicted class in the region (Eq. 3, mean
+  aggregation), per tile, averaged over the batch. It is not bounded by 1: it grows with the number of critical
+  regions, which is why the paper's weights are small. The cut only picks the regions; every pixel of a critical
+  region has a gradient, so missed ink below 0.5 is pushed up (unlike ``cbdice``). 2D only, as the paper.
+
 What differs from the references, and why:
 
 - One ink channel with logits: the probability is ``sigmoid(logit)``, which is the references' two-class softmax.
@@ -32,8 +44,17 @@ What differs from the references, and why:
   prediction's skeleton is taken of the whole tile, so the edge of a supervised area does not cut it.
 - The value is ``1 - score`` (the clDice reference's form) for both terms. The cbDice reference returns ``-score``;
   the constant changes neither the gradient nor the training, and keeps every loss term at 0 or above.
+- Topograph: one ink channel, so only the ink class's graph is built (the reference's ``include_background=False``
+  with two classes); the reference's default also builds the papyrus class's graph and halves the sum, which counts
+  the same wrong pixels a second time with the connectivities swapped. Ignored pixels take the prediction as their
+  label, so they are never wrong and never part of a critical region, and a stroke that runs out of the supervised
+  area is not cut there. A tile whose pixels are all one class (all of it missed ink, say) has no edges; the reference
+  then builds an empty graph and gives 0, we follow the paper's Eq. 1 (no neighbours: critical). The reference's
+  threshold noise (``thres_distr``, off by default) is not ported; the cut is 0.5 (its default).
 - cbDice's distance transform is scipy's exact Euclidean one on the CPU (the reference calls MONAI's, on the GPU with
   cuCIM); both are the exact EDT, per tile.
+
+The Topograph graph is built on the CPU (scipy's connected components), like cbDice's distance transform.
 
 This module does not decide when the terms run or how much they weigh: ``config.LossTermConfig`` and
 ``losses.create_loss`` do. With ``topology_loss`` absent the ink loss is as before, bit for bit.
@@ -45,9 +66,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import label as connected_regions
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 # The terms ``topology_loss`` can name (``config.LossTermConfig``).
-TOPOLOGY_LOSSES = ("cldice", "cbdice", "cbdice_soft")
+TOPOLOGY_LOSSES = ("cldice", "cbdice", "cbdice_soft", "topograph")
 
 # Skeleton iterations of both references (clDice's SoftSkeletonize(num_iter=10); cbDice's iter_=10). A stroke wider
 # than about twice this many pixels keeps a band, not a line, as its skeleton.
@@ -322,6 +346,189 @@ def soft_cbdice_loss(
     return 1.0 - 2.0 * tprec * tsens / (tprec + tsens)
 
 
+# Topograph's four classes of a pixel, ``pred + 2 * label`` (the reference's ``paired_img``).
+_TN, _FP, _FN, _TP = 0, 1, 2, 3
+# The values the reference gives the four classes before its 2x2 diagonal test (``eight_connectivity=True``, its
+# default): true papyrus -4, false ink 1, missed ink 2, true ink 16. With ``a + d - b - c`` over a 2x2 block
+# ``[[a, b], [c, d]]``, a diagonal pair joins when the sum is above 7 (``th=7``), so ink (true ink above all) joins
+# across a corner and papyrus does not: ink is 8-connected, papyrus 4-connected, the paper's thickened foreground.
+_DIAGONAL_VALUES = np.array([-4, 1, 2, 16], dtype=np.int64)
+_DIAGONAL_THRESHOLD = 7
+# Sums of exactly 4 or 7 (a false-ink pair or a missed-ink pair across a corner) are the reference's "special" edges:
+# the regions touch only at a corner where the other diagonal is no correct pair. They keep regions apart in the
+# contraction and in the critical test, but join the ink components of each map (``identify_clusters``).
+_SPECIAL_SUMS = (4, 7)
+
+
+def _pairs(a: np.ndarray, b: np.ndarray, where: np.ndarray) -> np.ndarray:
+    """``(n, 2)`` region-label pairs at ``where``."""
+    return np.stack([a[where], b[where]], axis=1)
+
+
+def _undirected(pairs: np.ndarray, n_nodes: int) -> np.ndarray:
+    """Distinct undirected pairs ``u < v``, self pairs dropped; ``(m, 2)`` int64."""
+    pairs = pairs[pairs[:, 0] != pairs[:, 1]]
+    pairs = np.sort(pairs, axis=1)
+    keys = np.unique(pairs[:, 0].astype(np.int64) * n_nodes + pairs[:, 1])
+    return np.stack([keys // n_nodes, keys % n_nodes], axis=1)
+
+
+def _components(n_nodes: int, edges: np.ndarray) -> np.ndarray:
+    """Connected-component id of each node over ``edges`` (``(m, 2)``); a node without edges is its own."""
+    graph = coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(n_nodes, n_nodes))
+    return connected_components(graph, directed=False)[1]
+
+
+def topograph_critical_regions(pred: np.ndarray, label: np.ndarray) -> np.ndarray:
+    """Topograph's critical regions (Eq. 1-2) of one 2D tile.
+
+    Builds the reference's component graph: each class of ``pred + 2 * label`` cut into 4-connected regions
+    (``label_regions``); edges between regions that touch along a side or, by the diagonal test, at a corner
+    (``rag``); regions of one class joined across a non-special corner contracted into one node (``contract_graph``);
+    the ink components of the prediction and of the label over every edge (``identify_clusters``); and each wrong node
+    critical unless it has exactly one true-papyrus neighbour and its other neighbours lie in exactly one ink component
+    of the other map, special edges not counted (``get_critical_nodes``).
+
+    Args:
+        pred: ``(H, W)`` bool, the prediction cut at 0.5.
+        label: ``(H, W)`` bool, the label (ignored pixels already set to ``pred``).
+
+    Returns:
+        ``(H, W)`` int64: the index (0, 1, ...) of the critical region each pixel lies in, -1 elsewhere.
+
+    Raises:
+        ValueError: shapes that differ or are not 2D.
+    """
+    if pred.ndim != 2 or pred.shape != label.shape:
+        raise ValueError(f"pred and label must be the same (H, W), got {pred.shape} and {label.shape}")
+    paired = pred.astype(np.int64) + 2 * label.astype(np.int64)
+    regions = np.full(paired.shape, -1, dtype=np.int64)
+    node_class = []
+    for cls in (_TN, _FP, _FN, _TP):  # the reference's order, so its node numbers are ours
+        labelled, count = connected_regions(paired == cls)  # 4-connected (scipy's default cross)
+        regions[labelled > 0] = labelled[labelled > 0] - 1 + len(node_class)
+        node_class.extend([cls] * count)
+    node_class = np.asarray(node_class, dtype=np.int64)
+    n_nodes = len(node_class)
+    out = np.full(paired.shape, -1, dtype=np.int64)
+    if n_nodes == 1:  # one class over the whole tile: no edges; wrong means critical (module docstring)
+        if node_class[0] in (_FP, _FN):
+            out[:] = 0
+        return out
+
+    values = _DIAGONAL_VALUES[paired]
+    side = np.concatenate([
+        _pairs(regions[1:, :], regions[:-1, :], values[1:, :] != values[:-1, :]),
+        _pairs(regions[:, 1:], regions[:, :-1], values[:, 1:] != values[:, :-1]),
+    ])
+    corner = values[:-1, :-1] - values[:-1, 1:] - values[1:, :-1] + values[1:, 1:]
+    right, left = (regions[:-1, :-1], regions[1:, 1:]), (regions[:-1, 1:], regions[1:, :-1])
+    normal = np.concatenate([
+        side,
+        _pairs(*right, corner > _DIAGONAL_THRESHOLD),
+        _pairs(*left, corner < -_DIAGONAL_THRESHOLD),
+    ])
+    special = np.concatenate([
+        _pairs(*right, np.isin(corner, _SPECIAL_SUMS)),
+        _pairs(*left, np.isin(-corner, _SPECIAL_SUMS)),
+    ])
+    special = _undirected(special, n_nodes)
+    normal = _undirected(normal, n_nodes)
+    # networkx keeps one edge per pair and the reference adds the special ones last, so a pair that is both is special.
+    special_keys = special[:, 0] * n_nodes + special[:, 1]
+    normal = normal[~np.isin(normal[:, 0] * n_nodes + normal[:, 1], special_keys)]
+
+    # contract_graph: same class (never true papyrus, which never joins across a corner) over non-special edges.
+    same = (node_class[normal[:, 0]] == node_class[normal[:, 1]]) & (node_class[normal[:, 0]] != _TN)
+    node = _components(n_nodes, normal[same])
+    n_merged = int(node.max()) + 1
+    merged_class = np.zeros(n_merged, dtype=np.int64)
+    merged_class[node] = node_class
+    # Edges between contracted nodes; networkx merges a pair's edge data, so it is special if any of its edges is.
+    all_edges = np.concatenate([normal, special])
+    is_special = np.concatenate([np.zeros(len(normal), bool), np.ones(len(special), bool)])
+    mapped = np.stack([node[all_edges[:, 0]], node[all_edges[:, 1]]], axis=1)
+    keep = mapped[:, 0] != mapped[:, 1]
+    mapped, is_special = np.sort(mapped[keep], axis=1), is_special[keep]
+    keys = mapped[:, 0] * n_merged + mapped[:, 1]
+    unique_keys, inverse = np.unique(keys, return_inverse=True)
+    edge_special = np.zeros(len(unique_keys), dtype=bool)
+    np.logical_or.at(edge_special, inverse, is_special)
+    edges = np.stack([unique_keys // n_merged, unique_keys % n_merged], axis=1)
+
+    # identify_clusters: the ink components of the prediction (false and true ink) and of the label (missed and true
+    # ink), over every edge, special ones included.
+    pred_ink = np.isin(merged_class, (_FP, _TP))
+    label_ink = np.isin(merged_class, (_FN, _TP))
+    pred_cluster = _components(n_merged, edges[pred_ink[edges[:, 0]] & pred_ink[edges[:, 1]]])
+    label_cluster = _components(n_merged, edges[label_ink[edges[:, 0]] & label_ink[edges[:, 1]]])
+
+    # get_critical_nodes, over non-special edges in both directions.
+    plain = edges[~edge_special]
+    src = np.concatenate([plain[:, 0], plain[:, 1]])
+    dst = np.concatenate([plain[:, 1], plain[:, 0]])
+    wrong = np.isin(merged_class, (_FP, _FN))
+    from_wrong = wrong[src]
+    src, dst = src[from_wrong], dst[from_wrong]
+    to_papyrus = merged_class[dst] == _TN
+    papyrus_count = np.bincount(src[to_papyrus], minlength=n_merged)
+    # The other map's ink component of each non-papyrus neighbour: the label's for false ink, the prediction's for
+    # missed ink.
+    other = np.where(merged_class[src] == _FP, label_cluster[dst], pred_cluster[dst])[~to_papyrus]
+    ink_pairs = np.unique(src[~to_papyrus] * n_merged + other)
+    ink_count = np.bincount(ink_pairs // n_merged, minlength=n_merged)
+    critical = wrong & ((papyrus_count != 1) | (ink_count != 1))
+    index = np.full(n_merged, -1, dtype=np.int64)
+    index[critical] = np.arange(int(critical.sum()))
+    return index[node[regions]]
+
+
+def topograph_loss(logits: torch.Tensor, target: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Topograph's component graph loss (Lux, Berger et al. 2025, Eq. 3, mean aggregation; module docstring).
+
+    Per tile: the sum over its critical regions (:func:`topograph_critical_regions`) of the mean probability of the
+    predicted class in the region (``p`` for false ink, ``1 - p`` for missed ink); then the mean over the batch, as the
+    reference divides by the batch size.
+
+    Args:
+        logits: ``(B, 1, H, W)`` ink logits.
+        target: the same shape, ink labels (above 0 is ink).
+        mask: the same shape, True where a pixel is supervised; None: every pixel. Elsewhere the label is the
+            prediction, so the pixel is never wrong.
+
+    Returns:
+        A scalar of 0 or more (0 with no critical region); not bounded by 1.
+
+    Raises:
+        ValueError: not ``(B, 1, H, W)`` (the paper's graph is 2D), or target / mask of another shape.
+    """
+    _check_spatial(logits, "logits")
+    if logits.ndim != 4:
+        raise ValueError(f"topograph is 2D only: logits must be (B, 1, H, W), got {tuple(logits.shape)}")
+    if target.shape != logits.shape or (mask is not None and mask.shape != logits.shape):
+        raise ValueError(f"target and mask must have the logits' shape {tuple(logits.shape)}")
+    prob = torch.sigmoid(logits.float())[:, 0]
+    with torch.no_grad():
+        pred = (prob > 0.5).cpu().numpy()  # the reference's argmax of two classes: a tie at 0.5 is papyrus
+        label = (target[:, 0] > 0).cpu().numpy()
+        if mask is not None:
+            supervised = mask[:, 0].bool().cpu().numpy()
+            label = np.where(supervised, label, pred)
+    predicted_class = torch.where(prob > 0.5, prob, 1.0 - prob)
+    total = prob.new_zeros(())
+    for index in range(prob.shape[0]):
+        critical = torch.from_numpy(topograph_critical_regions(pred[index], label[index])).to(prob.device)
+        inside = critical >= 0
+        if not bool(inside.any()):
+            continue
+        ids = critical[inside]
+        count = int(ids.max()) + 1
+        sums = prob.new_zeros(count).index_add(0, ids, predicted_class[index][inside])
+        sizes = torch.bincount(ids, minlength=count).to(prob.dtype)
+        total = total + (sums / sizes).sum()
+    return total / prob.shape[0]
+
+
 def topology_loss(
     name: str,
     logits: torch.Tensor,
@@ -330,7 +537,7 @@ def topology_loss(
     *,
     iterations: int = DEFAULT_SKELETON_ITERATIONS,
 ) -> torch.Tensor:
-    """The named term (:data:`TOPOLOGY_LOSSES`) with its reference's smoothing.
+    """The named term (:data:`TOPOLOGY_LOSSES`) with its reference's smoothing (``iterations``: the skeleton terms').
 
     Raises:
         ValueError: an unknown name.
@@ -341,4 +548,6 @@ def topology_loss(
         return cbdice_loss(logits, target, mask, iterations=iterations)
     if name == "cbdice_soft":
         return soft_cbdice_loss(logits, target, mask, iterations=iterations)
+    if name == "topograph":  # no skeleton: ``iterations`` does not apply
+        return topograph_loss(logits, target, mask)
     raise ValueError(f"topology_loss must be one of {TOPOLOGY_LOSSES}, got {name!r}")

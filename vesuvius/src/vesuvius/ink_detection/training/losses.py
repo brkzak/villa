@@ -84,7 +84,8 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
     before, bit for bit.
 
     Topology term (``topology_loss``, ``topology_weight``; ``topology_losses``): soft clDice (Shit et al. 2021),
-    cbDice (Shi et al. 2024) or our soft cbDice (``cbdice_soft``, no 0.5 cut) of the batch, added as ``topology_weight`` times the term to the BCE and Dice, as both
+    cbDice (Shi et al. 2024), our soft cbDice (``cbdice_soft``, no 0.5 cut) or Topograph's component graph loss
+    (``topograph``, Lux, Berger et al. 2025; 2D only) of the batch, added as ``topology_weight`` times the term to the BCE and Dice, as both
     papers add it next to Dice and cross-entropy. It reads the hard labels of the supervised pixels only, so the
     PU loss's unlabeled pixels and every ignored pixel count as neither ink nor papyrus in it. None (the default) is
     the loss without it, bit for bit.
