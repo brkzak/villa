@@ -35,7 +35,7 @@ from vesuvius.ink_detection.training.dilation import (
     resolve_dilation_distances,
 )
 from vesuvius.ink_detection.models.input_padding import center_pad_input_depth
-from vesuvius.ink_detection.training.losses import PU_UNLABELED_TARGET
+from vesuvius.ink_detection.training.losses import PU_UNLABELED_TARGET, with_teacher
 from vesuvius.ink_detection.training.metrics import BalancedAccuracy, Confusion
 from vesuvius.ink_detection.training.stitching import run_model_forward
 from vesuvius.ink_detection.types import ConfusionCounts, MetricBatch, SamplingPolicy
@@ -207,6 +207,17 @@ def prepare_loss_inputs(
             ignore_mask.float(), size=output_size, mode="nearest"
         ).to(dtype=targets.dtype)
     return predictions, targets, ignore_mask
+
+
+def teacher_probabilities(teacher_predictions):
+    """The EMA teacher's ink probabilities for bootstrapping (``losses.LabelSmoothedDCAndBCELoss``, Bootstrapping):
+    the sigmoid of its prepared logits in float32, detached, a list for deep supervision as the predictions are."""
+
+    if isinstance(teacher_predictions, (list, tuple)):
+        return type(teacher_predictions)(
+            teacher_probabilities(level) for level in teacher_predictions
+        )
+    return torch.sigmoid(teacher_predictions.detach().float())
 
 
 def prepare_validation_loss_inputs(
@@ -675,6 +686,10 @@ def _run_training(request: TrainingRequest) -> int:
     freeze_encoder = config.ink.model.freeze_encoder
     frozen_encoder = unwrapped_model.shared_encoder if freeze_encoder else None
     ema_model = deepcopy(unwrapped_model) if config.ema.enabled else None
+    # Bootstrapping's teacher is the EMA copy (losses.LabelSmoothedDCAndBCELoss); the config refuses one without it.
+    bootstrap_beta = config.ink.loss.bootstrap_beta
+    if bootstrap_beta is not None and ema_model is None:
+        raise ValueError("loss.bootstrap_beta needs ema.enabled: the EMA weights are its teacher")
     if ema_model is not None:
         ema_model.eval()
         for parameter in ema_model.parameters():
@@ -849,6 +864,29 @@ def _run_training(request: TrainingRequest) -> int:
             targets_with_ignore = concatenate_deep_supervision_ignore(
                 targets, ignore_mask, loss_predictions
             )
+            if bootstrap_beta is not None:
+                # Bootstrapping (losses.LabelSmoothedDCAndBCELoss): the EMA weights' prediction of this same batch
+                # is the teacher. It is taken before this step's EMA update and carries no gradient.
+                with torch.no_grad():
+                    with accelerator.autocast():
+                        teacher_predictions = run_model_forward(
+                            ema_model,
+                            get_model_input(batch),
+                            config.model_crop_size,
+                            stitched=config.use_stitched_forward,
+                            use_gradient_checkpointing=False,
+                        )
+                    teacher_loss_predictions, _, _ = prepare_loss_inputs(
+                        teacher_predictions,
+                        batch,
+                        mode=config.ink.data.mode,
+                        force_full_supervision=config.force_full_supervision,
+                        pu_unlabeled_label=config.ink.loss.pu_unlabeled_label,
+                    )
+                    targets_with_ignore = with_teacher(
+                        targets_with_ignore,
+                        teacher_probabilities(teacher_loss_predictions),
+                    )
             loss_inputs = (
                 type(loss_predictions)(
                     value.float() for value in loss_predictions
@@ -1089,6 +1127,12 @@ def _run_training(request: TrainingRequest) -> int:
                             val_targets, val_ignore, val_loss_predictions
                         )
                     )
+                    if bootstrap_beta is not None:
+                        # The label is its own teacher: the val_loss is measured against the labels alone, so it
+                        # compares with a run without bootstrapping.
+                        val_targets_with_ignore = with_teacher(
+                            val_targets_with_ignore, None
+                        )
                     val_loss = loss(
                         type(val_loss_predictions)(
                             value.float() for value in val_loss_predictions
@@ -1164,6 +1208,11 @@ def _run_training(request: TrainingRequest) -> int:
                                 ema_loss_predictions,
                             )
                         )
+                        if bootstrap_beta is not None:
+                            # As the val_loss above: against the labels alone.
+                            ema_targets_with_ignore = with_teacher(
+                                ema_targets_with_ignore, None
+                            )
                         ema_val_loss = loss(
                             type(ema_loss_predictions)(
                                 value.float() for value in ema_loss_predictions

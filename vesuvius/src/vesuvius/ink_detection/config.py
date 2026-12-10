@@ -1197,6 +1197,10 @@ class LossConfig:
     terms: tuple[LossTermConfig, ...]
     # The ink label value of an unlabeled pixel when a term has a PU prior (train.prepare_loss_inputs); None without.
     pu_unlabeled_label: int | None = None
+    # Soft bootstrapping (losses.LabelSmoothedDCAndBCELoss, Bootstrapping): every term's BCE target becomes
+    # beta * label + (1 - beta) * the EMA teacher's prediction. Strictly between 0 and 1; None is the plain loss. One
+    # value for the whole loss, as the teacher's prediction rides in the targets every term reads (losses.with_teacher).
+    bootstrap_beta: float | None = None
 
     @classmethod
     def from_mapping(cls, authored: Mapping[str, Any]) -> "LossConfig":
@@ -1317,7 +1321,22 @@ class LossConfig:
         return cls(
             terms=tuple(terms),
             pu_unlabeled_label=_pu_unlabeled_label(authored) if pu else None,
+            bootstrap_beta=_bootstrap_beta(raw_loss),
         )
+
+
+def _bootstrap_beta(raw_loss: Mapping[str, Any]) -> float | None:
+    """The loss's ``bootstrap_beta`` (absent or null: no bootstrapping). Strictly between 0 and 1: 1 would be the
+    plain loss and 0 would train on the teacher's prediction alone, with the labels gone."""
+    value = raw_loss.get("bootstrap_beta")
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"loss.bootstrap_beta must be a number strictly between 0 and 1, got {value!r}")
+    value = float(value)
+    if not (math.isfinite(value) and 0.0 < value < 1.0):
+        raise ValueError(f"loss.bootstrap_beta must be strictly between 0 and 1, got {value}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -1768,6 +1787,14 @@ class TrainingConfig:
                 "dynamic_label with patch_discovery_mode='unlabeled' requires "
                 "force_full_supervision=true"
             )
+        if ink.loss.bootstrap_beta is not None:
+            ema_settings = EmaConfig.from_mapping(canonical)
+            # The teacher of the bootstrapped target is the EMA copy of the weights (train.py, Bootstrapping).
+            if not ema_settings.enabled:
+                raise ValueError("loss.bootstrap_beta needs ema.enabled: the EMA weights are its teacher")
+            if dynamic_label is not None or force_full_supervision:
+                # Untested together: a dynamic label already replaces the labels with a frozen model's prediction.
+                raise ValueError("loss.bootstrap_beta cannot be used with dynamic_label")
         group_objective = _group_objective_config(canonical)
         if group_objective is not None:
             # Both modes need each sample's dataset; the coordinate patches of extra_patches carry none.

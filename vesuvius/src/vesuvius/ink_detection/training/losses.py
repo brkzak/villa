@@ -84,6 +84,22 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
     papers add it next to Dice and cross-entropy. It reads the hard labels of the supervised pixels only, so the
     PU loss's unlabeled pixels and every ignored pixel count as neither ink nor papyrus in it. None (the default) is
     the loss without it, bit for bit.
+
+    Bootstrapping (``bootstrap_beta``; soft bootstrapping, Reed et al. 2014, "Training Deep Neural Networks on Noisy
+    Labels with Bootstrapping", Eq. 6): the BCE target of a supervised pixel becomes
+
+        t = beta * label + (1 - beta) * q
+
+    with ``q`` a teacher's ink probability for that pixel, so where the teacher is sure it partly overrules the label.
+    Reed et al. take ``q`` from the network being trained; that can confirm its own mistakes, so the training loop
+    takes it from the EMA copy of the weights (``train.py``), which moves slowly and is not trained on this batch's
+    gradient. ``q`` rides in the targets as extra channels (:func:`with_teacher`: label channels, teacher channels,
+    ignore channel), so every term, deep-supervision scale and group of the batch gets its own slice. Computed as
+    ``label + (1 - beta) * (q - label)``, so a target whose teacher is the label itself is the label bit for bit
+    (validation, :func:`with_teacher` with no teacher). Label smoothing then acts on ``t`` as on a label. Only the
+    BCE of the supervised pixels changes: the Dice term, the topology term, the class weights and the PU loss's
+    unlabeled pixels read the label as before. None (the default) is the loss without it, bit for bit, and the
+    targets carry no teacher channel.
     """
 
     def __init__(
@@ -97,6 +113,7 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
         topology_loss: str | None = None,
         topology_weight: float = 0.0,
         topology_iterations: int = DEFAULT_SKELETON_ITERATIONS,
+        bootstrap_beta: float | None = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -134,6 +151,14 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
         self.topology_loss = topology_loss
         self.topology_weight = float(topology_weight) if topology_loss is not None else 0.0
         self.topology_iterations = int(topology_iterations)
+        if bootstrap_beta is not None:
+            if isinstance(bootstrap_beta, bool) or not (
+                math.isfinite(float(bootstrap_beta)) and 0.0 < float(bootstrap_beta) < 1.0
+            ):
+                raise ValueError(f"bootstrap_beta must be strictly between 0 and 1, got {bootstrap_beta!r}")
+            if not self.use_ignore_label:
+                raise ValueError("bootstrap_beta needs the ignore channel (use_ignore_label): the teacher rides before it")
+        self.bootstrap_beta = None if bootstrap_beta is None else float(bootstrap_beta)
 
     def _pu_bce_sum(
         self, net_output: torch.Tensor, target_regions: torch.Tensor, mask: torch.Tensor
@@ -193,18 +218,26 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
         target: torch.Tensor,
         loss_mask: torch.Tensor = None,
     ):
+        teacher = None
         if self.use_ignore_label:
             if target.dtype == torch.bool:
                 mask = ~target[:, -1:]
             else:
                 mask = (1 - target[:, -1:]).bool()
             target_regions = target[:, :-1]
+            if self.bootstrap_beta is not None:
+                target_regions, teacher = split_teacher(target_regions, net_output.shape[1])
         else:
             target_regions = target
             mask = loss_mask
 
         dc_loss = self.dc(net_output, target_regions, loss_mask=mask)
-        smoothed_targets = self._smooth_bce_targets(target_regions)
+        bce_targets = target_regions
+        if teacher is not None:
+            # Class docstring, Bootstrapping: written so a teacher equal to the label leaves the label bit for bit.
+            label = target_regions.float()
+            bce_targets = label + (1.0 - self.bootstrap_beta) * (teacher.float() - label)
+        smoothed_targets = self._smooth_bce_targets(bce_targets)
         weights = self._class_weights(target_regions)
         if mask is not None:
             pixel_ce = self.ce(net_output, smoothed_targets)
@@ -229,6 +262,50 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
             self.topology_loss, net_output, target_regions, mask, iterations=self.topology_iterations
         )
         return total + self.topology_weight * topology
+
+
+def split_teacher(target_regions: torch.Tensor, channels: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split targets without their ignore channel into ``(label, teacher)``, ``channels`` each (the prediction's).
+
+    Raises:
+        ValueError: the targets do not hold exactly two blocks of ``channels`` (no teacher channel, or a wrong one).
+    """
+    if target_regions.shape[1] != 2 * channels:
+        raise ValueError(
+            f"bootstrapping needs label and teacher channels ({2 * channels} before the ignore channel), "
+            f"got {target_regions.shape[1]}: build the targets with with_teacher"
+        )
+    return target_regions[:, :channels], target_regions[:, channels:]
+
+
+def with_teacher(targets: Any, teacher: Any | None) -> Any:
+    """Targets with the teacher's ink probabilities put in before the ignore channel (LabelSmoothedDCAndBCELoss,
+    Bootstrapping).
+
+    Args:
+        targets: ``(B, C + 1, ...)`` label channels then the ignore channel, or a list of them (deep supervision).
+        teacher: ``(B, C, ...)`` probabilities in [0, 1] of the same shape as the label channels (a list matching
+            ``targets``), or None: the label itself is the teacher, so the bootstrapped target is the label bit for
+            bit (validation, where the loss is measured against the labels alone).
+
+    Returns:
+        ``(B, 2C + 1, ...)`` label, teacher, ignore; a list when ``targets`` is one.
+
+    Raises:
+        ValueError: a teacher whose shape or scale count does not match the targets.
+    """
+    if isinstance(targets, (list, tuple)):
+        if teacher is not None and (not isinstance(teacher, (list, tuple)) or len(teacher) != len(targets)):
+            raise ValueError("the teacher must have one prediction per deep-supervision scale of the targets")
+        return type(targets)(
+            with_teacher(level, None if teacher is None else teacher[index]) for index, level in enumerate(targets)
+        )
+    label, ignore = targets[:, :-1], targets[:, -1:]
+    if teacher is None:
+        teacher = label
+    elif tuple(teacher.shape) != tuple(label.shape):
+        raise ValueError(f"teacher shape {tuple(teacher.shape)} does not match the labels' {tuple(label.shape)}")
+    return torch.cat((label, teacher.to(dtype=label.dtype), ignore), dim=1)
 
 
 class WeightedLossTerm(nn.Module):
@@ -340,6 +417,7 @@ def create_loss(config: InkConfig) -> CompositeLoss:
             topology_loss=term.topology_loss,
             topology_weight=term.topology_weight,
             topology_iterations=term.topology_iterations,
+            bootstrap_beta=config.loss.bootstrap_beta,
         )
         terms.append(
             WeightedLossTerm(
