@@ -134,8 +134,11 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
     (CIFAR-100). None (the default) is the loss without it, bit for bit.
 
     Confident pixel masking (``confident_mask_threshold`` ``c``): in training mode, a supervised pixel is left out of
-    every term (BCE, Dice, topology, ELR) when the teacher is sure the label is wrong: labelled ink with ``q`` at
-    ``1 - c`` or below, or labelled papyrus with ``q`` at ``c`` or above. It is the "small-loss" idea of co-teaching
+    every term (BCE, Dice, topology, ELR) when the teacher is sure the label is wrong: labelled ink with ``r`` at
+    ``1 - c`` or below, or labelled papyrus with ``r`` at ``c`` or above. ``r`` is the teacher's ``q`` on the label's
+    scale, ``(q - s / 2) / (1 - s)`` with ``s`` the BCE label smoothing: a teacher trained with smoothing gives
+    ``s / 2`` and ``1 - s / 2`` (0.25 and 0.75 at 0.5) when it is sure, never 0 or 1, so ``c`` 0.9 means 90 % of the
+    way from one smoothed target to the other. Without smoothing ``r`` is ``q``. It is the "small-loss" idea of co-teaching
     (Han et al. 2018) and of confident learning (Northcutt et al. 2021), with the EMA teacher as the judge, so the
     model is not pushed toward a label the teacher has long rejected. The pixel counts as ignored, not as the other
     class (bootstrapping does that). The share of supervised pixels left out is reported as the auxiliary metric
@@ -216,6 +219,8 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
         self.uses_teacher = any(
             value is not None for value in (self.bootstrap_beta, self.elr_lambda, self.confident_mask_threshold)
         )
+        if self.confident_mask_threshold is not None and self.bce_label_smoothing >= 1.0:
+            raise ValueError("confident_mask_threshold needs bce_label_smoothing below 1: at 1 every target is 0.5")
         if self.uses_teacher and not self.use_ignore_label:
             raise ValueError("a teacher (ELR, confident masking) needs the ignore channel (use_ignore_label)")
 
@@ -338,11 +343,13 @@ class LabelSmoothedDCAndBCELoss(DC_and_BCE_loss):
 
     def _teacher_rejects(self, target_regions: torch.Tensor, teacher: torch.Tensor) -> torch.Tensor:
         """``(B, 1, ...)`` bool: pixels whose label the teacher is sure of the other way (class docstring, Confident
-        pixel masking). A pixel rejected in any channel is rejected, as the ignore channel is one for all."""
+        pixel masking), the teacher read on the label's scale. A pixel rejected in any channel is rejected, as the
+        ignore channel is one for all."""
         threshold = self.confident_mask_threshold
         label_is_ink = target_regions.float() >= 0.5
-        q = teacher.float()
-        rejected = torch.where(label_is_ink, q <= 1.0 - threshold, q >= threshold)
+        smoothing = self.bce_label_smoothing
+        sure = (teacher.float() - 0.5 * smoothing) / (1.0 - smoothing)
+        rejected = torch.where(label_is_ink, sure <= 1.0 - threshold, sure >= threshold)
         return rejected.any(dim=1, keepdim=True)
 
 

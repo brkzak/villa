@@ -169,16 +169,17 @@ def test_elr_and_masking_need_the_teacher_channel():
 
 
 def test_masking_leaves_out_exactly_the_pixels_the_teacher_rejects():
-    """A pixel the teacher is sure of the other way (ink label with q <= 1 - c, papyrus label with q >= c) leaves
-    every term: the loss equals the plain loss with those pixels in the ignore channel, and masked_share counts
-    them among the supervised pixels. A teacher that is unsure (between the two cuts) leaves the pixel in."""
+    """A pixel the teacher is sure of the other way (ink label with r <= 1 - c, papyrus label with r >= c, r the
+    teacher on the label's scale) leaves every term: the loss equals the plain loss with those pixels in the ignore
+    channel, and masked_share counts them among the supervised pixels. A teacher that is unsure (between the two
+    cuts) leaves the pixel in. With smoothing 0.5 a sure teacher reads 0.25 / 0.75, so r = 2 q - 0.5."""
     label = _label()
     ignore = _ignore(label)
-    teacher = label.clone() * 0.6 + 0.2  # unsure everywhere: nothing rejected
-    teacher[0, 0, 5, 3:6] = 0.05  # labelled ink, teacher sure of papyrus
-    teacher[1, 0, 0, 0:4] = 0.97  # labelled papyrus, teacher sure of ink
-    teacher[1, 0, 14, 0:4] = 0.99  # the same, but ignored already: not counted
-    teacher[0, 0, 6, 3] = 0.1  # labelled ink at exactly 1 - c: rejected
+    teacher = label.clone() * 0.3 + 0.35  # unsure everywhere (r 0.2 / 0.8): nothing rejected
+    teacher[0, 0, 5, 3:6] = 0.27  # labelled ink, teacher sure of papyrus (r 0.04)
+    teacher[1, 0, 0, 0:4] = 0.74  # labelled papyrus, teacher sure of ink (r 0.98)
+    teacher[1, 0, 14, 0:4] = 0.75  # the same, but ignored already: not counted
+    teacher[0, 0, 6, 3] = 0.29  # labelled ink just inside r <= 1 - c (r 0.08): rejected
     logits = _logits(label.shape, seed=6)
     kwargs = {**KWARGS, "topology_loss": "cldice", "topology_weight": 0.5}
     loss, aux = LabelSmoothedDCAndBCELoss(confident_mask_threshold=0.9, **kwargs)(
@@ -190,6 +191,16 @@ def test_masking_leaves_out_exactly_the_pixels_the_teacher_rejects():
     plain = LabelSmoothedDCAndBCELoss(**kwargs)(logits, _targets(label, torch.clamp(ignore + rejected, max=1.0)))
     torch.testing.assert_close(loss, plain)
     assert math.isclose(float(aux["masked_share"]), 8 / float((ignore == 0).sum()), rel_tol=1e-6)
+
+
+def test_without_smoothing_the_mask_reads_the_teacher_as_it_is():
+    """At smoothing 0 the label scale is the probability: a papyrus pixel at q 0.9 is rejected at c 0.9, one at
+    0.89 is kept."""
+    label = torch.zeros(1, 1, 2, 2)
+    teacher = torch.tensor([[[[0.9, 0.89], [0.0, 0.0]]]])
+    module = LabelSmoothedDCAndBCELoss(confident_mask_threshold=0.9, **{**KWARGS, "bce_label_smoothing": 0.0})
+    _, aux = module(torch.zeros_like(label), with_teacher(_targets(label), teacher))
+    assert float(aux["masked_share"]) == 0.25
 
 
 def test_masking_acts_in_training_mode_only():
