@@ -237,3 +237,50 @@ def test_the_training_step_takes_the_teacher_from_the_ema_weights(tmp_path: Path
         assert target.shape[1] == 3  # label, teacher, ignore
         torch.testing.assert_close(target[:, 1:2], torch.full_like(target[:, 1:2], torch.sigmoid(
             torch.tensor(ema_value)).item()))
+
+
+def test_the_teacher_forward_runs_before_the_trained_models_forward(tmp_path: Path, monkeypatch):
+    """The EMA teacher's forward must not run while the trained model's graph is held: on the 12 GB RX 7700 XT the
+    teacher's conv3d after the trained forward ran out of memory (ELR fine-tunes, step 751). In every step the
+    teacher's forward (no gradient) comes first and the trained model's forward (with gradient) second; the targets
+    the loss reads are still the EMA teacher's, as the test above checks."""
+    import accelerate  # noqa: F401  (the training entry needs it)
+    import vesuvius.ink_detection.data.dataset as dataset_module
+    import vesuvius.ink_detection.models.model as model_module
+    import vesuvius.ink_detection.training.losses as losses_module
+    import vesuvius.ink_detection.training.optimizers as optimizers_module
+    import vesuvius.ink_detection.training.samplers as samplers_module
+
+    authored = _training_mapping()
+    authored.update({
+        "num_iterations": 2, "out_dir": str(tmp_path / "output"), "grad_acc_steps": 1, "mixed_precision": "no",
+        "dataloader_workers": 0, "pin_memory": False, "val_every": 99, "save_every": 2, "log_every": 99,
+        "ema": {"enabled": True, "decay": 0.5, "start_step": 0, "update_every_steps": 1, "validate": False,
+                "save_in_checkpoint": True},
+        "loss": {"dice_weight": 0.25, "elr_lambda": 3.0},
+    })
+    authored["model_config"]["pretrained_backbone"] = "synthetic"
+    config_path = tmp_path / "training.json"
+    config_path.write_text(json.dumps(authored), encoding="utf-8")
+
+    forwards_with_gradient: list[bool] = []
+    real_forward = train_module.run_model_forward
+
+    def recording_forward(*args, **kwargs):
+        forwards_with_gradient.append(torch.is_grad_enabled())
+        return real_forward(*args, **kwargs)
+
+    monkeypatch.setattr(train_module, "run_model_forward", recording_forward)
+    monkeypatch.setattr(dataset_module, "InkDataset", _SyntheticTrainingDataset)
+    monkeypatch.setattr(model_module, "make_model", lambda config: _SyntheticTrainingModel())
+    monkeypatch.setattr(losses_module, "create_loss", lambda config: _RecordingLoss())
+    monkeypatch.setattr(optimizers_module, "create_training_optimizer",
+                        lambda model, config: torch.optim.SGD(model.parameters(), lr=0.1))
+    monkeypatch.setattr(samplers_module, "build_sampling_policy",
+                        lambda patches, config, batch_size: SimpleNamespace(
+                            batch_sampler=None, shuffle=False, sampler=None, generator=None, audit={}))
+    monkeypatch.setattr(train_module, "create_training_scheduler", lambda optimizer, config: _RecordingScheduler())
+
+    assert train_module._run_training(stage_training_request(config_path)) == 0
+
+    assert forwards_with_gradient == [False, True, False, True]

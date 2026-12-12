@@ -844,6 +844,34 @@ def _run_training(request: TrainingRequest) -> int:
             )
 
         with accelerator.accumulate(model):
+            teacher_probabilities_now = None
+            if uses_teacher:
+                # Bootstrapping, ELR and masking (losses.LabelSmoothedDCAndBCELoss): the EMA weights' prediction of
+                # this same batch is the teacher. It is taken before this step's EMA update and carries no gradient.
+                # It runs before the trained model's forward, not after: then its activations are freed before the
+                # trained model's graph is built, and the two never share the GPU. After it, the 12 GB RX 7700 XT
+                # ran out of memory in the EMA model's first conv3d (ls-elr-l7, twice at step 751). The EMA model is
+                # in eval mode and its forward draws no random numbers, so the teacher is the same either way.
+                with torch.no_grad():
+                    with accelerator.autocast():
+                        teacher_predictions = run_model_forward(
+                            ema_model,
+                            get_model_input(batch),
+                            config.model_crop_size,
+                            stitched=config.use_stitched_forward,
+                            use_gradient_checkpointing=False,
+                        )
+                    teacher_loss_predictions, _, _ = prepare_loss_inputs(
+                        teacher_predictions,
+                        batch,
+                        mode=config.ink.data.mode,
+                        force_full_supervision=config.force_full_supervision,
+                        pu_unlabeled_label=config.ink.loss.pu_unlabeled_label,
+                    )
+                    teacher_probabilities_now = teacher_probabilities(
+                        teacher_loss_predictions
+                    )
+                    del teacher_predictions, teacher_loss_predictions
             with accelerator.autocast():
                 predictions = run_model_forward(
                     model,
@@ -870,28 +898,10 @@ def _run_training(request: TrainingRequest) -> int:
                 targets, ignore_mask, loss_predictions
             )
             if uses_teacher:
-                # Bootstrapping, ELR and masking (losses.LabelSmoothedDCAndBCELoss): the EMA weights' prediction of
-                # this same batch is the teacher. It is taken before this step's EMA update and carries no gradient.
-                with torch.no_grad():
-                    with accelerator.autocast():
-                        teacher_predictions = run_model_forward(
-                            ema_model,
-                            get_model_input(batch),
-                            config.model_crop_size,
-                            stitched=config.use_stitched_forward,
-                            use_gradient_checkpointing=False,
-                        )
-                    teacher_loss_predictions, _, _ = prepare_loss_inputs(
-                        teacher_predictions,
-                        batch,
-                        mode=config.ink.data.mode,
-                        force_full_supervision=config.force_full_supervision,
-                        pu_unlabeled_label=config.ink.loss.pu_unlabeled_label,
-                    )
-                    targets_with_ignore = with_teacher(
-                        targets_with_ignore,
-                        teacher_probabilities(teacher_loss_predictions),
-                    )
+                targets_with_ignore = with_teacher(
+                    targets_with_ignore, teacher_probabilities_now
+                )
+                teacher_probabilities_now = None
             loss_inputs = (
                 type(loss_predictions)(
                     value.float() for value in loss_predictions
