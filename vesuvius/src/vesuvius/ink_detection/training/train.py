@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 from copy import deepcopy
 from dataclasses import dataclass
 import json
@@ -276,6 +277,27 @@ def masked_unsmoothed_bce_with_logits(
         logits.detach().float(), targets.detach().float(), reduction="none"
     )
     return (elements * valid_mask).sum() / valid_mask.sum().clamp_min(1.0)
+
+
+def release_accelerator_memory(device: torch.device, log, when: str) -> None:
+    """Give the GPU memory no tensor uses back to the device and log how much is free ``when``.
+
+    Python's collector runs first, so tensors held only by reference cycles are gone before the allocator's
+    cached blocks are released. On a CUDA (or ROCm) device the line logged has the device's free and total memory
+    and what this process allocated and reserved: a later out-of-memory error can then be told apart from memory
+    another process holds. Other devices release nothing and log nothing. No tensor value changes.
+    """
+    gc.collect()
+    if device.type != "cuda":
+        return
+    torch.cuda.empty_cache()
+    free, total = torch.cuda.mem_get_info(device)
+    gib = 1024**3
+    log(
+        f"gpu memory {when}: {free / gib:.2f} of {total / gib:.2f} GiB free, "
+        f"{torch.cuda.memory_allocated(device) / gib:.2f} GiB allocated and "
+        f"{torch.cuda.memory_reserved(device) / gib:.2f} GiB reserved by this process"
+    )
 
 
 def append_validation_metrics(path: str | Path, record: Mapping) -> None:
@@ -793,6 +815,7 @@ def _run_training(request: TrainingRequest) -> int:
     write_gradient_health()
     write_sampling_audit(start_step)
     train_iterator = iter(train_loader)
+    release_accelerator_memory(accelerator.device, accelerator.print, "before the first step")
     latest_val_loss = None
     latest_ema_val_loss = None
     best_checkpoint_value = None
@@ -1277,6 +1300,18 @@ def _run_training(request: TrainingRequest) -> int:
                             preview_targets,
                             preview_ignore,
                         )
+
+            # The last validation batch's tensors (both models' predictions with an EMA, the preview's) and the
+            # loader's prefetched batches would otherwise live until the next pass, and the cached blocks of the
+            # pass would stay cut to its sizes. The next training step then found no 2.39 GiB block on the 12 GB
+            # RX 7700 XT: every run with EMA weights (ELR, bootstrapping, masking) died in the backward of the step
+            # after its first validation pass (step 751), seven times. Freeing them changes no value computed.
+            val_batch = val_predictions = val_loss_predictions = val_targets = val_ignore = None
+            val_targets_with_ignore = primary_val_predictions = val_loss = displayed_predictions = None
+            ema_predictions = ema_loss_predictions = ema_targets_with_ignore = ema_val_loss = None
+            preview_batch = preview_predictions = preview_targets = preview_ignore = None
+            val_iterator = None
+            release_accelerator_memory(accelerator.device, accelerator.print, f"after validation at step {step}")
 
             mean_val_loss = float((val_loss_total / val_batches).item())
             mean_val_bce = float((val_bce_total / val_batches).item())
